@@ -289,6 +289,7 @@ class ClientRuntime {
         const int register_status = ugdr::control::client_register_mr(
             client_, pd->daemon_identity, memory, static_cast<std::uint32_t>(access), &identity,
             &accepted);
+        ugdr::gpu::close_exported_cuda_memory(&memory);
         if (register_status != 0) {
             errno = register_status;
             return nullptr;

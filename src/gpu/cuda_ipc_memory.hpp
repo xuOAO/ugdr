@@ -12,18 +12,28 @@ constexpr std::size_t kMaxCudaIpcHandleSize = 256;
 
 using GpuUuid = std::array<std::uint8_t, kGpuUuidSize>;
 
+enum class CudaMemoryHandleKind : std::uint8_t {
+    cuda_ipc_handle = 0,
+    vmm_posix_fd = 1,
+};
+
 struct ExportedCudaMemory {
     GpuUuid gpu_uuid{};
     std::uint64_t client_address = 0;
     std::uint64_t allocation_size = 0;
     std::uint64_t allocation_offset = 0;
     std::uint64_t length = 0;
+    CudaMemoryHandleKind handle_kind = CudaMemoryHandleKind::cuda_ipc_handle;
+    int posix_fd = -1;
     std::vector<std::byte> ipc_handle;
 };
 
 struct CudaIpcMapping {
     GpuUuid gpu_uuid{};
     std::uint64_t daemon_base_address = 0;
+    std::uint64_t allocation_size = 0;
+    std::uint64_t opaque_handle = 0;
+    CudaMemoryHandleKind handle_kind = CudaMemoryHandleKind::cuda_ipc_handle;
 };
 
 class CudaIpcMemoryBackend {
@@ -35,6 +45,7 @@ class CudaIpcMemoryBackend {
 };
 
 int export_cuda_memory(void *address, std::size_t length, ExportedCudaMemory *memory) noexcept;
+void close_exported_cuda_memory(ExportedCudaMemory *memory) noexcept;
 
 class RuntimeCudaIpcMemoryBackend final : public CudaIpcMemoryBackend {
   public:

@@ -116,6 +116,8 @@ target_link_libraries(ugdr_gpu
 )
 
 add_library(ugdr_cuda_backend STATIC
+    src/gpu/copy_engine.cpp
+    src/gpu/copy_engine_copy_backend.cpp
     src/gpu/cuda_batch_copy_backend.cu
     src/gpu/gpudirect_visibility.cu
     src/gpu/persistent_copy_backend.cu

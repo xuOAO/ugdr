@@ -3,6 +3,7 @@
 #include "queue/descriptors.hpp"
 
 #include <arpa/inet.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -53,11 +54,17 @@ bool valid_memory(const gpu::ExportedCudaMemory &memory) noexcept {
     if (uuid_is_zero(memory.gpu_uuid) || memory.client_address == 0 || memory.length == 0 ||
         memory.allocation_size == 0 || memory.allocation_offset > memory.allocation_size ||
         memory.length > memory.allocation_size - memory.allocation_offset ||
-        memory.client_address < memory.allocation_offset || memory.ipc_handle.empty() ||
-        memory.ipc_handle.size() > gpu::kMaxCudaIpcHandleSize) {
+        memory.client_address < memory.allocation_offset) {
         return false;
     }
-    return true;
+    switch (memory.handle_kind) {
+    case gpu::CudaMemoryHandleKind::cuda_ipc_handle:
+        return !memory.ipc_handle.empty() && memory.ipc_handle.size() <= gpu::kMaxCudaIpcHandleSize;
+    case gpu::CudaMemoryHandleKind::vmm_posix_fd:
+        return memory.ipc_handle.empty();
+    default:
+        return false;
+    }
 }
 
 bool valid_access(std::uint32_t access) noexcept {
@@ -153,6 +160,9 @@ UgdrControlRequest make_register_mr_request(std::uint64_t pd_identity,
     request.length = memory.length;
     request.access = access;
     (void)encode_mr_registration(memory, &request.opaque);
+    if (memory.handle_kind == gpu::CudaMemoryHandleKind::vmm_posix_fd) {
+        request.fd_indices = {0};
+    }
     return request;
 }
 
@@ -185,7 +195,7 @@ int encode_mr_registration(const gpu::ExportedCudaMemory &memory, std::vector<st
     std::vector<std::byte> encoded;
     encoded.reserve(kMrRegistrationFixedSize + memory.ipc_handle.size());
     append(&encoded, htons(kMrPayloadVersion));
-    append(&encoded, std::uint16_t{0});
+    append(&encoded, htons(static_cast<std::uint16_t>(memory.handle_kind)));
     const auto *uuid = reinterpret_cast<const std::byte *>(memory.gpu_uuid.data());
     encoded.insert(encoded.end(), uuid, uuid + memory.gpu_uuid.size());
     append(&encoded, host_to_network64(memory.client_address));
@@ -204,17 +214,20 @@ int decode_mr_registration(const std::vector<std::byte> &bytes, std::uint64_t le
     }
     std::size_t offset = 0;
     std::uint16_t version = 0;
-    std::uint16_t reserved = 0;
-    if (!read(bytes, &offset, &version) || !read(bytes, &offset, &reserved)) {
+    std::uint16_t raw_handle_kind = 0;
+    if (!read(bytes, &offset, &version) || !read(bytes, &offset, &raw_handle_kind)) {
         return EPROTO;
     }
     if (ntohs(version) != kMrPayloadVersion) {
         return EPROTONOSUPPORT;
     }
-    if (reserved != 0) {
+    const std::uint16_t handle_kind = ntohs(raw_handle_kind);
+    if (handle_kind != static_cast<std::uint16_t>(gpu::CudaMemoryHandleKind::cuda_ipc_handle) &&
+        handle_kind != static_cast<std::uint16_t>(gpu::CudaMemoryHandleKind::vmm_posix_fd)) {
         return EPROTO;
     }
     gpu::ExportedCudaMemory decoded;
+    decoded.handle_kind = static_cast<gpu::CudaMemoryHandleKind>(handle_kind);
     std::memcpy(decoded.gpu_uuid.data(), bytes.data() + offset, decoded.gpu_uuid.size());
     offset += decoded.gpu_uuid.size();
     std::uint64_t client_address = 0;
@@ -230,11 +243,18 @@ int decode_mr_registration(const std::vector<std::byte> &bytes, std::uint64_t le
     decoded.allocation_offset = network_to_host64(allocation_offset);
     decoded.length = length;
     handle_size = ntohl(handle_size);
-    if (handle_size == 0 || handle_size > gpu::kMaxCudaIpcHandleSize ||
-        handle_size != bytes.size() - offset) {
-        return EPROTO;
+    if (decoded.handle_kind == gpu::CudaMemoryHandleKind::cuda_ipc_handle) {
+        if (handle_size == 0 || handle_size > gpu::kMaxCudaIpcHandleSize ||
+            handle_size != bytes.size() - offset) {
+            return EPROTO;
+        }
+        decoded.ipc_handle.assign(bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.end());
+    } else {
+        if (handle_size != 0 || offset != bytes.size()) {
+            return EPROTO;
+        }
+        decoded.posix_fd = -1;
     }
-    decoded.ipc_handle.assign(bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.end());
     if (!valid_memory(decoded)) {
         return EINVAL;
     }
@@ -364,7 +384,8 @@ ControlServiceResult PdMrCqService::handle_destroy_pd(ipc::SessionId session_id,
 
 ControlServiceResult PdMrCqService::handle_register_mr(ipc::SessionId session_id,
                                                        DecodedControlRequest &request) {
-    if (!request.value.fd_indices.empty() || !request.file_descriptors.empty() ||
+    if (request.value.fd_indices.size() > 1 || request.file_descriptors.size() > 1 ||
+        request.value.fd_indices.size() != request.file_descriptors.size() ||
         !valid_access(request.value.access)) {
         return response_for(request, EINVAL);
     }
@@ -377,6 +398,17 @@ ControlServiceResult PdMrCqService::handle_register_mr(ipc::SessionId session_id
         decode_mr_registration(request.value.opaque, request.value.length, &memory);
     if (decode_status != 0) {
         return response_for(request, decode_status);
+    }
+    if (memory.handle_kind == gpu::CudaMemoryHandleKind::cuda_ipc_handle) {
+        if (!request.value.fd_indices.empty() || !request.file_descriptors.empty()) {
+            return response_for(request, EINVAL);
+        }
+    } else {
+        if (request.value.fd_indices != std::vector<std::uint32_t>{0} ||
+            request.file_descriptors.size() != 1 || !request.file_descriptors[0].valid()) {
+            return response_for(request, EINVAL);
+        }
+        memory.posix_fd = request.file_descriptors[0].get();
     }
     gpu::CudaIpcMapping mapping;
     const int open_status = memory_backend_.open(memory, &mapping);
@@ -654,7 +686,21 @@ int client_register_mr(ControlClient &client, std::uint64_t pd_identity,
         return EINVAL;
     }
     UgdrControlResponse response;
-    const int call_status = client.call(std::move(request), &response);
+    int call_status = 0;
+    if (memory.handle_kind == gpu::CudaMemoryHandleKind::vmm_posix_fd) {
+        if (memory.posix_fd < 0) {
+            return EINVAL;
+        }
+        const int dup_fd = ::dup(memory.posix_fd);
+        if (dup_fd < 0) {
+            return errno != 0 ? errno : EBADF;
+        }
+        std::vector<ipc::UniqueFd> file_descriptors;
+        file_descriptors.emplace_back(dup_fd);
+        call_status = client.call(std::move(request), std::move(file_descriptors), &response);
+    } else {
+        call_status = client.call(std::move(request), &response);
+    }
     if (call_status != 0) {
         return call_status;
     }

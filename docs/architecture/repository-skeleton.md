@@ -19,6 +19,10 @@ Loop Worker `CopyBackend` contract and `ugdr_gpu` persistent-copy primitives. Ke
 adapter separate prevents Client-side CUDA memory export users from inheriting the Worker
 data-plane dependency graph. F07-S01 composes that adapter into the official `ugdr_daemon` so the
 reviewed public API path reaches the Persistent Backend without a benchmark-private service.
+`ugdr_cuda_backend` also provides the opt-in pure-userspace multi-PCE Copy Engine backend
+(`CopyEngineContext`, `CopyEngineMemoryBackend`, and `CopyEngineCopyBackend`), paired with
+backward-compatible CUDA VMM POSIX FD MR export in `ugdr_gpu` and `ugdr_control` while keeping
+`PersistentCudaCopyBackend` as the default daemon path.
 
 F04 adds `ugdr_queue` as the shared data-plane layout boundary. It owns versioned SPSC ring
 memory, descriptor slots, and mapping validation; `ugdr_control` creates and transfers those

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "control/qp.hpp"
+#include "gpu/copy_engine.hpp"
+#include "gpu/copy_engine_copy_backend.hpp"
 #include "gpu/cuda_ipc_memory.hpp"
 #include "gpu/persistent_copy_backend.hpp"
 #include "worker/local_transport.hpp"
@@ -11,9 +13,15 @@
 
 namespace ugdr::daemon {
 
+enum class CopyBackendKind : std::uint8_t {
+    persistent = 0,
+    copy_engine = 1,
+};
+
 class DataService final : public control::ControlService {
   public:
-    explicit DataService(std::uint64_t max_batch_delay_nanoseconds = 50'000);
+    explicit DataService(std::uint64_t max_batch_delay_nanoseconds = 50'000,
+                         CopyBackendKind backend_kind = CopyBackendKind::persistent);
 
     control::ControlServiceResult handle(ipc::SessionId session_id,
                                          control::DecodedControlRequest request) override;
@@ -33,15 +41,22 @@ class DataService final : public control::ControlService {
     int stop_backend(bool preserve_workers) noexcept;
     void progress_backend_shutdown();
     void record_status(int status) noexcept;
+    [[nodiscard]] bool backend_accepting() const noexcept;
+    [[nodiscard]] bool backend_draining() const noexcept;
+    [[nodiscard]] worker::CopyBackend &active_copy_backend() noexcept;
 
     static constexpr std::size_t kRequestCapacity = 512;
     static constexpr std::size_t kResponseCapacity = 64;
     static constexpr std::size_t kBackendCapacity = 1024;
 
-    gpu::RuntimeCudaIpcMemoryBackend memory_backend_;
+    CopyBackendKind backend_kind_ = CopyBackendKind::persistent;
+    std::unique_ptr<gpu::RuntimeCudaIpcMemoryBackend> cuda_memory_backend_;
+    std::unique_ptr<gpu::CopyEngineMemoryBackend> copy_engine_memory_backend_;
+    gpu::CudaIpcMemoryBackend *memory_backend_ = nullptr;
     control::QpService service_;
     std::unique_ptr<worker::LocalTransport> transport_;
-    gpu::PersistentCudaCopyBackend backend_;
+    gpu::PersistentCudaCopyBackend persistent_backend_;
+    gpu::CopyEngineCopyBackend copy_engine_backend_;
     std::unique_ptr<worker::LoopWorker> requester_;
     std::unique_ptr<worker::LoopWorker> responder_;
     ipc::SessionId stage_buffer_session_ = 0;

@@ -104,10 +104,38 @@ target_link_libraries(ugdr_client_daemon_cuda_benchmark
         ugdr_gpu
         ugdr_ipc
         ugdr_worker
+        ${CUDA_DRIVER_LIBRARY}
 )
 
 add_executable(ugdr_cuda_batch_descriptor_benchmark
     cuda_batch_descriptor_benchmark.cu
+)
+
+add_executable(ugdr_copy_engine_descriptor_benchmark
+    copy_engine_descriptor_benchmark.cpp
+)
+target_include_directories(ugdr_copy_engine_descriptor_benchmark
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(ugdr_copy_engine_descriptor_benchmark
+    PRIVATE
+        ugdr_cuda_backend
+)
+
+add_test(
+    NAME ugdr_copy_engine_descriptor_benchmark_smoke
+    COMMAND ugdr_copy_engine_descriptor_benchmark
+        --warmup 2
+        --latency-iterations 4
+        --bandwidth-iterations 4
+        --random-iterations 1
+)
+set_tests_properties(
+    ugdr_copy_engine_descriptor_benchmark_smoke
+    PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 30
 )
 
 add_test(
@@ -148,6 +176,22 @@ add_test(
 )
 set_tests_properties(
     ugdr_client_daemon_cuda_batch_benchmark_smoke
+    PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 30
+)
+add_test(
+    NAME ugdr_client_daemon_copy_engine_benchmark_smoke
+    COMMAND ugdr_client_daemon_cuda_benchmark
+        --backend copy-engine
+        --warmup-batches 1
+        --bandwidth-batches 2
+        --wr-bytes 65536
+        --latency-warmup 1
+        --latency-iterations 4
+)
+set_tests_properties(
+    ugdr_client_daemon_copy_engine_benchmark_smoke
     PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 30
