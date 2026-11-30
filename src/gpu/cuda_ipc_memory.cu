@@ -2,6 +2,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstring>
@@ -148,23 +149,51 @@ int export_cuda_memory(void *address, std::size_t length, ExportedCudaMemory *me
     if (device_status != CUDA_SUCCESS) {
         return driver_status(device_status);
     }
-    cudaIpcMemHandle_t handle{};
-    status = cudaIpcGetMemHandle(
-        &handle, reinterpret_cast<void *>(static_cast<std::uintptr_t>(allocation_base)));
-    if (status != cudaSuccess) {
-        return cuda_status(status);
-    }
-
     ExportedCudaMemory exported;
     std::memcpy(exported.gpu_uuid.data(), uuid.bytes, exported.gpu_uuid.size());
     exported.client_address = client_address;
     exported.allocation_size = static_cast<std::uint64_t>(allocation_size);
     exported.allocation_offset = client_address - base_address;
     exported.length = static_cast<std::uint64_t>(length);
+
+    CUmemGenericAllocationHandle vmm_handle = 0;
+    if (cuMemRetainAllocationHandle(
+            &vmm_handle, reinterpret_cast<void *>(static_cast<std::uintptr_t>(allocation_base))) ==
+        CUDA_SUCCESS) {
+        int exported_fd = -1;
+        const CUresult export_status = cuMemExportToShareableHandle(
+            &exported_fd, vmm_handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+        (void)cuMemRelease(vmm_handle);
+        if (export_status != CUDA_SUCCESS || exported_fd < 0) {
+            return export_status != CUDA_SUCCESS ? driver_status(export_status) : EIO;
+        }
+        exported.handle_kind = CudaMemoryHandleKind::vmm_posix_fd;
+        exported.posix_fd = exported_fd;
+        *memory = std::move(exported);
+        return 0;
+    }
+
+    cudaIpcMemHandle_t handle{};
+    status = cudaIpcGetMemHandle(
+        &handle, reinterpret_cast<void *>(static_cast<std::uintptr_t>(allocation_base)));
+    if (status != cudaSuccess) {
+        return cuda_status(status);
+    }
+    exported.handle_kind = CudaMemoryHandleKind::cuda_ipc_handle;
     const auto *handle_begin = reinterpret_cast<const std::byte *>(&handle);
     exported.ipc_handle.assign(handle_begin, handle_begin + sizeof(handle));
     *memory = std::move(exported);
     return 0;
+}
+
+void close_exported_cuda_memory(ExportedCudaMemory *memory) noexcept {
+    if (memory == nullptr) {
+        return;
+    }
+    if (memory->posix_fd >= 0) {
+        (void)::close(memory->posix_fd);
+        memory->posix_fd = -1;
+    }
 }
 
 RuntimeCudaIpcMemoryBackend::RuntimeCudaIpcMemoryBackend() noexcept {
@@ -224,9 +253,6 @@ int RuntimeCudaIpcMemoryBackend::open(const ExportedCudaMemory &memory, CudaIpcM
     if (mapping == nullptr || initialization_status_ != 0) {
         return mapping == nullptr ? EINVAL : initialization_status_;
     }
-    if (memory.ipc_handle.size() != sizeof(cudaIpcMemHandle_t)) {
-        return EINVAL;
-    }
     const DeviceRuntime *const device = find_device(devices_, memory.gpu_uuid);
     if (device == nullptr) {
         return ENODEV;
@@ -236,6 +262,57 @@ int RuntimeCudaIpcMemoryBackend::open(const ExportedCudaMemory &memory, CudaIpcM
         return selected.status();
     }
 
+    if (memory.handle_kind == CudaMemoryHandleKind::vmm_posix_fd) {
+        if (memory.posix_fd < 0 || memory.allocation_size == 0) {
+            return EINVAL;
+        }
+        CUmemGenericAllocationHandle imported_handle = 0;
+        CUresult cu_status = cuMemImportFromShareableHandle(
+            &imported_handle,
+            reinterpret_cast<void *>(static_cast<std::uintptr_t>(memory.posix_fd)),
+            CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+        if (cu_status != CUDA_SUCCESS) {
+            return driver_status(cu_status);
+        }
+        CUdeviceptr mapped_base = 0;
+        cu_status = cuMemAddressReserve(&mapped_base,
+                                        static_cast<std::size_t>(memory.allocation_size), 0, 0, 0);
+        if (cu_status != CUDA_SUCCESS) {
+            (void)cuMemRelease(imported_handle);
+            return driver_status(cu_status);
+        }
+        cu_status = cuMemMap(mapped_base, static_cast<std::size_t>(memory.allocation_size), 0,
+                             imported_handle, 0);
+        if (cu_status != CUDA_SUCCESS) {
+            (void)cuMemAddressFree(mapped_base, static_cast<std::size_t>(memory.allocation_size));
+            (void)cuMemRelease(imported_handle);
+            return driver_status(cu_status);
+        }
+        CUmemAccessDesc access{};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = device->ordinal;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        cu_status = cuMemSetAccess(mapped_base, static_cast<std::size_t>(memory.allocation_size),
+                                   &access, 1);
+        if (cu_status != CUDA_SUCCESS) {
+            (void)cuMemUnmap(mapped_base, static_cast<std::size_t>(memory.allocation_size));
+            (void)cuMemAddressFree(mapped_base, static_cast<std::size_t>(memory.allocation_size));
+            (void)cuMemRelease(imported_handle);
+            return driver_status(cu_status);
+        }
+        CudaIpcMapping opened;
+        opened.gpu_uuid = memory.gpu_uuid;
+        opened.daemon_base_address = static_cast<std::uint64_t>(mapped_base);
+        opened.allocation_size = memory.allocation_size;
+        opened.opaque_handle = static_cast<std::uint64_t>(imported_handle);
+        opened.handle_kind = CudaMemoryHandleKind::vmm_posix_fd;
+        *mapping = opened;
+        return 0;
+    }
+
+    if (memory.ipc_handle.size() != sizeof(cudaIpcMemHandle_t)) {
+        return EINVAL;
+    }
     cudaIpcMemHandle_t handle{};
     std::memcpy(&handle, memory.ipc_handle.data(), sizeof(handle));
     void *daemon_base = nullptr;
@@ -248,6 +325,8 @@ int RuntimeCudaIpcMemoryBackend::open(const ExportedCudaMemory &memory, CudaIpcM
     opened.gpu_uuid = memory.gpu_uuid;
     opened.daemon_base_address =
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(daemon_base));
+    opened.allocation_size = memory.allocation_size;
+    opened.handle_kind = CudaMemoryHandleKind::cuda_ipc_handle;
     *mapping = opened;
     return 0;
 }
@@ -263,6 +342,21 @@ int RuntimeCudaIpcMemoryBackend::close(const CudaIpcMapping &mapping) noexcept {
     ScopedDevice selected(device->ordinal);
     if (selected.status() != 0) {
         return selected.status();
+    }
+    if (mapping.handle_kind == CudaMemoryHandleKind::vmm_posix_fd) {
+        const auto base = static_cast<CUdeviceptr>(mapping.daemon_base_address);
+        const auto size = static_cast<std::size_t>(mapping.allocation_size);
+        const auto handle = static_cast<CUmemGenericAllocationHandle>(mapping.opaque_handle);
+        const CUresult unmap_status = cuMemUnmap(base, size);
+        const CUresult free_status = cuMemAddressFree(base, size);
+        const CUresult release_status = cuMemRelease(handle);
+        if (unmap_status != CUDA_SUCCESS) {
+            return driver_status(unmap_status);
+        }
+        if (free_status != CUDA_SUCCESS) {
+            return driver_status(free_status);
+        }
+        return driver_status(release_status);
     }
     void *const daemon_base =
         reinterpret_cast<void *>(static_cast<std::uintptr_t>(mapping.daemon_base_address));

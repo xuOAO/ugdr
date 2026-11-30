@@ -49,6 +49,14 @@ std::uint64_t configured_max_batch_delay() noexcept {
                : kDefaultMaxBatchDelayNanoseconds;
 }
 
+ugdr::daemon::CopyBackendKind configured_copy_backend() noexcept {
+    const char *const value = std::getenv("UGDR_COPY_BACKEND");
+    if (value != nullptr && std::strcmp(value, "copy-engine") == 0) {
+        return ugdr::daemon::CopyBackendKind::copy_engine;
+    }
+    return ugdr::daemon::CopyBackendKind::persistent;
+}
+
 void notify_ready(int ready_fd, char state) noexcept {
     if (ready_fd >= 0) {
         (void)::write(ready_fd, &state, 1);
@@ -57,7 +65,7 @@ void notify_ready(int ready_fd, char state) noexcept {
 
 int run_server(const char *socket_path) {
     const int ready_fd = configured_ready_fd();
-    ugdr::daemon::DataService service(configured_max_batch_delay());
+    ugdr::daemon::DataService service(configured_max_batch_delay(), configured_copy_backend());
     const char *const require_cuda = std::getenv("UGDR_REQUIRE_CUDA");
     if (service.initialization_status() != 0 && require_cuda != nullptr &&
         std::strcmp(require_cuda, "1") == 0) {

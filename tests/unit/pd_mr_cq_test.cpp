@@ -67,11 +67,25 @@ int main() {
     ugdr::gpu::ExportedCudaMemory round_trip;
     if (ugdr::control::encode_mr_registration(memory, &bytes) != 0 ||
         ugdr::control::decode_mr_registration(bytes, memory.length, &round_trip) != 0 ||
+        round_trip.handle_kind != ugdr::gpu::CudaMemoryHandleKind::cuda_ipc_handle ||
         round_trip.gpu_uuid != memory.gpu_uuid ||
         round_trip.client_address != memory.client_address ||
         round_trip.allocation_size != memory.allocation_size ||
         round_trip.allocation_offset != memory.allocation_offset ||
         round_trip.length != memory.length || round_trip.ipc_handle != memory.ipc_handle) {
+        return 1;
+    }
+    auto vmm_memory = memory;
+    vmm_memory.handle_kind = ugdr::gpu::CudaMemoryHandleKind::vmm_posix_fd;
+    vmm_memory.ipc_handle.clear();
+    vmm_memory.posix_fd = -1;
+    std::vector<std::byte> vmm_bytes;
+    ugdr::gpu::ExportedCudaMemory vmm_round_trip;
+    if (ugdr::control::encode_mr_registration(vmm_memory, &vmm_bytes) != 0 ||
+        ugdr::control::decode_mr_registration(vmm_bytes, vmm_memory.length, &vmm_round_trip) != 0 ||
+        vmm_round_trip.handle_kind != ugdr::gpu::CudaMemoryHandleKind::vmm_posix_fd ||
+        !vmm_round_trip.ipc_handle.empty() || vmm_round_trip.gpu_uuid != vmm_memory.gpu_uuid ||
+        vmm_round_trip.client_address != vmm_memory.client_address) {
         return 1;
     }
     auto unsupported_version = bytes;

@@ -1,4 +1,6 @@
 #include "control/qp.hpp"
+#include "gpu/copy_engine.hpp"
+#include "gpu/copy_engine_copy_backend.hpp"
 #include "gpu/cuda_batch_copy_backend.hpp"
 #include "gpu/cuda_ipc_memory.hpp"
 #include "gpu/persistent_copy_backend.hpp"
@@ -7,6 +9,7 @@
 #include "worker/local_transport.hpp"
 #include "worker/worker.hpp"
 
+#include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -30,9 +33,94 @@ namespace {
 #if defined(UGDR_TEST_CUDA_BATCH_BACKEND)
 using TestCudaBackend = ugdr::gpu::CudaBatchCopyBackend;
 using TestCudaBackendState = ugdr::gpu::CudaBatchCopyBackendState;
+using TestMemoryBackend = ugdr::gpu::RuntimeCudaIpcMemoryBackend;
+#elif defined(UGDR_TEST_COPY_ENGINE_BACKEND)
+using TestCudaBackend = ugdr::gpu::CopyEngineCopyBackend;
+using TestCudaBackendState = ugdr::gpu::CopyEngineCopyBackendState;
+using TestMemoryBackend = ugdr::gpu::CopyEngineMemoryBackend;
 #else
 using TestCudaBackend = ugdr::gpu::PersistentCudaCopyBackend;
 using TestCudaBackendState = ugdr::gpu::PersistentCudaCopyBackendState;
+using TestMemoryBackend = ugdr::gpu::RuntimeCudaIpcMemoryBackend;
+#endif
+
+#if defined(UGDR_TEST_COPY_ENGINE_BACKEND)
+class TestVmmBuffer {
+  public:
+    ~TestVmmBuffer() {
+        release();
+    }
+
+    bool allocate(std::size_t bytes) {
+        release();
+        if (cuInit(0) != CUDA_SUCCESS) {
+            return false;
+        }
+        CUdevice device = 0;
+        if (cuDeviceGet(&device, 0) != CUDA_SUCCESS) {
+            return false;
+        }
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device;
+        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        std::size_t granularity = 0;
+        if (cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+                CUDA_SUCCESS ||
+            granularity == 0) {
+            return false;
+        }
+        const std::size_t aligned = ((bytes + granularity - 1) / granularity) * granularity;
+        if (cuMemCreate(&handle_, aligned, &prop, 0) != CUDA_SUCCESS) {
+            return false;
+        }
+        if (cuMemAddressReserve(&ptr_, aligned, granularity, 0, 0) != CUDA_SUCCESS) {
+            (void)cuMemRelease(handle_);
+            handle_ = 0;
+            return false;
+        }
+        if (cuMemMap(ptr_, aligned, 0, handle_, 0) != CUDA_SUCCESS) {
+            (void)cuMemAddressFree(ptr_, aligned);
+            (void)cuMemRelease(handle_);
+            ptr_ = 0;
+            handle_ = 0;
+            return false;
+        }
+        CUmemAccessDesc access{};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = device;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemSetAccess(ptr_, aligned, &access, 1) != CUDA_SUCCESS) {
+            release();
+            return false;
+        }
+        size_ = aligned;
+        return true;
+    }
+
+    void release() {
+        if (ptr_ != 0) {
+            (void)cuMemUnmap(ptr_, size_);
+            (void)cuMemAddressFree(ptr_, size_);
+            ptr_ = 0;
+        }
+        if (handle_ != 0) {
+            (void)cuMemRelease(handle_);
+            handle_ = 0;
+        }
+        size_ = 0;
+    }
+
+    [[nodiscard]] void *data() const noexcept {
+        return reinterpret_cast<void *>(ptr_);
+    }
+
+  private:
+    CUmemGenericAllocationHandle handle_ = 0;
+    CUdeviceptr ptr_ = 0;
+    std::size_t size_ = 0;
+};
 #endif
 
 class LoopDataService final : public ugdr::control::ControlService {
@@ -108,7 +196,7 @@ class LoopDataService final : public ugdr::control::ControlService {
         return backend_status;
     }
 
-    ugdr::gpu::RuntimeCudaIpcMemoryBackend memory_backend;
+    TestMemoryBackend memory_backend;
     ugdr::control::QpService service;
     ugdr::worker::LocalTransport transport;
     TestCudaBackend backend;
@@ -136,6 +224,10 @@ class LoopDataService final : public ugdr::control::ControlService {
 #if defined(UGDR_TEST_CUDA_BATCH_BACKEND)
         ugdr::gpu::CudaBatchCopyBackendConfig config;
         config.device_ordinal = 0;
+#elif defined(UGDR_TEST_COPY_ENGINE_BACKEND)
+        ugdr::gpu::CopyEngineCopyBackendConfig config;
+        config.device_ordinal = 0;
+        config.external_context = memory_backend.context();
 #else
         ugdr::gpu::PersistentCudaCopyBackendConfig config;
         config.device_ordinal = 0;
@@ -318,6 +410,10 @@ int main() {
     int result = 0;
     void *source = nullptr;
     void *target = nullptr;
+#if defined(UGDR_TEST_COPY_ENGINE_BACKEND)
+    TestVmmBuffer source_vmm;
+    TestVmmBuffer target_vmm;
+#endif
     ugdr_context *context = nullptr;
     ugdr_pd *source_pd = nullptr;
     ugdr_pd *target_pd = nullptr;
@@ -335,6 +431,20 @@ int main() {
     }
 
     do {
+#if defined(UGDR_TEST_COPY_ENGINE_BACKEND)
+        const bool allocated =
+            source_vmm.allocate(allocation_size) && target_vmm.allocate(allocation_size);
+        source = source_vmm.data();
+        target = target_vmm.data();
+        if (!allocated ||
+            cudaMemcpy(source, source_data.data(), source_data.size(), cudaMemcpyHostToDevice) !=
+                cudaSuccess ||
+            cudaMemset(target, 0, allocation_size) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            result = 77;
+            break;
+        }
+#else
         if (cudaMalloc(&source, allocation_size) != cudaSuccess ||
             cudaMalloc(&target, allocation_size) != cudaSuccess ||
             cudaMemcpy(source, source_data.data(), source_data.size(), cudaMemcpyHostToDevice) !=
@@ -344,6 +454,7 @@ int main() {
             result = 77;
             break;
         }
+#endif
         int device_count = 0;
         ugdr_device **devices = ugdr_get_device_list(&device_count);
         context = devices != nullptr && device_count == 1 ? ugdr_open_device(devices[0]) : nullptr;
@@ -584,12 +695,17 @@ int main() {
     if (context != nullptr) {
         cleanup_ok = ugdr_close_device(context) == 0 && cleanup_ok;
     }
+#if defined(UGDR_TEST_COPY_ENGINE_BACKEND)
+    source_vmm.release();
+    target_vmm.release();
+#else
     if (source != nullptr) {
         cleanup_ok = cudaFree(source) == cudaSuccess && cleanup_ok;
     }
     if (target != nullptr) {
         cleanup_ok = cudaFree(target) == cudaSuccess && cleanup_ok;
     }
+#endif
     (void)::close(progress_pipe[1]);
     (void)::unsetenv("UGDR_DAEMON_SOCKET");
 

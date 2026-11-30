@@ -237,9 +237,10 @@ const ContextRecord *DeviceContextService::resolve_context(ipc::SessionId sessio
 
 class ControlClient::Impl {
   public:
-    int call(UgdrControlRequest request, DecodedControlResponse *response) {
+    int call(UgdrControlRequest request, std::vector<ipc::UniqueFd> file_descriptors,
+             DecodedControlResponse *response) {
         ipc::IpcMessage encoded;
-        const int encode_status = encode_request(request, {}, &encoded);
+        const int encode_status = encode_request(request, std::move(file_descriptors), &encoded);
         if (encode_status != 0) {
             return -encode_status;
         }
@@ -264,9 +265,14 @@ class ControlClient::Impl {
         return 0;
     }
 
-    int call(UgdrControlRequest request, UgdrControlResponse *response) {
+    int call(UgdrControlRequest request, DecodedControlResponse *response) {
+        return call(std::move(request), {}, response);
+    }
+
+    int call(UgdrControlRequest request, std::vector<ipc::UniqueFd> file_descriptors,
+             UgdrControlResponse *response) {
         DecodedControlResponse decoded;
-        const int status = call(std::move(request), &decoded);
+        const int status = call(std::move(request), std::move(file_descriptors), &decoded);
         if (status != 0) {
             return status;
         }
@@ -276,6 +282,10 @@ class ControlClient::Impl {
         }
         *response = std::move(decoded.value);
         return 0;
+    }
+
+    int call(UgdrControlRequest request, UgdrControlResponse *response) {
+        return call(std::move(request), {}, response);
     }
 
     ipc::IpcClient client;
@@ -359,6 +369,14 @@ int ControlClient::call(UgdrControlRequest request, UgdrControlResponse *respons
         return EINVAL;
     }
     return impl_->call(std::move(request), response);
+}
+
+int ControlClient::call(UgdrControlRequest request, std::vector<ipc::UniqueFd> file_descriptors,
+                        UgdrControlResponse *response) {
+    if (response == nullptr) {
+        return EINVAL;
+    }
+    return impl_->call(std::move(request), std::move(file_descriptors), response);
 }
 
 int ControlClient::call(UgdrControlRequest request, DecodedControlResponse *response) {

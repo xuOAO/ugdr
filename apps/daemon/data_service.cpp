@@ -8,8 +8,19 @@
 
 namespace ugdr::daemon {
 
-DataService::DataService(std::uint64_t max_batch_delay_nanoseconds)
-    : service_(memory_backend_), max_batch_delay_nanoseconds_(max_batch_delay_nanoseconds) {
+DataService::DataService(std::uint64_t max_batch_delay_nanoseconds, CopyBackendKind backend_kind)
+    : backend_kind_(backend_kind),
+      cuda_memory_backend_(backend_kind == CopyBackendKind::persistent
+                               ? std::make_unique<gpu::RuntimeCudaIpcMemoryBackend>()
+                               : nullptr),
+      copy_engine_memory_backend_(backend_kind == CopyBackendKind::copy_engine
+                                      ? std::make_unique<gpu::CopyEngineMemoryBackend>(0U)
+                                      : nullptr),
+      memory_backend_(
+          backend_kind == CopyBackendKind::copy_engine
+              ? static_cast<gpu::CudaIpcMemoryBackend *>(copy_engine_memory_backend_.get())
+              : static_cast<gpu::CudaIpcMemoryBackend *>(cuda_memory_backend_.get())),
+      service_(*memory_backend_), max_batch_delay_nanoseconds_(max_batch_delay_nanoseconds) {
 }
 
 control::ControlServiceResult DataService::handle(ipc::SessionId session_id,
@@ -24,7 +35,7 @@ control::ControlServiceResult DataService::handle(ipc::SessionId session_id,
     const std::uint64_t registration_pd = request.value.object_identity;
     if ((method == control::ControlMethod::deregister_mr ||
          method == control::ControlMethod::destroy_qp) &&
-        backend_.state() != gpu::PersistentCudaCopyBackendState::stopped) {
+        !stopped()) {
         const int stop_status = stop_backend(true);
         if (stop_status != 0) {
             record_status(stop_status);
@@ -51,7 +62,7 @@ control::ControlServiceResult DataService::handle(ipc::SessionId session_id,
         }
     }
     if (result.response.status == 0 && method == control::ControlMethod::register_mr &&
-        workers_ready() && backend_.state() == gpu::PersistentCudaCopyBackendState::stopped) {
+        workers_ready() && stopped()) {
         record_status(start_backend());
     }
     return result;
@@ -88,7 +99,9 @@ void DataService::request_stop() noexcept {
 }
 
 int DataService::initialization_status() const noexcept {
-    return memory_backend_.initialization_status();
+    return backend_kind_ == CopyBackendKind::copy_engine
+               ? copy_engine_memory_backend_->initialization_status()
+               : cuda_memory_backend_->initialization_status();
 }
 
 int DataService::status() const noexcept {
@@ -100,7 +113,27 @@ bool DataService::workers_ready() const noexcept {
 }
 
 bool DataService::stopped() const noexcept {
-    return backend_.state() == gpu::PersistentCudaCopyBackendState::stopped;
+    return backend_kind_ == CopyBackendKind::copy_engine
+               ? copy_engine_backend_.state() == gpu::CopyEngineCopyBackendState::stopped
+               : persistent_backend_.state() == gpu::PersistentCudaCopyBackendState::stopped;
+}
+
+bool DataService::backend_accepting() const noexcept {
+    return backend_kind_ == CopyBackendKind::copy_engine
+               ? copy_engine_backend_.state() == gpu::CopyEngineCopyBackendState::accepting
+               : persistent_backend_.state() == gpu::PersistentCudaCopyBackendState::accepting;
+}
+
+bool DataService::backend_draining() const noexcept {
+    return backend_kind_ == CopyBackendKind::copy_engine
+               ? copy_engine_backend_.state() == gpu::CopyEngineCopyBackendState::draining
+               : persistent_backend_.state() == gpu::PersistentCudaCopyBackendState::draining;
+}
+
+worker::CopyBackend &DataService::active_copy_backend() noexcept {
+    return backend_kind_ == CopyBackendKind::copy_engine
+               ? static_cast<worker::CopyBackend &>(copy_engine_backend_)
+               : static_cast<worker::CopyBackend &>(persistent_backend_);
 }
 
 void DataService::reconcile_connected_qps() {
@@ -135,15 +168,22 @@ void DataService::reconcile_connected_qps() {
         return;
     }
     transport_ = std::make_unique<worker::LocalTransport>(kRequestCapacity, kResponseCapacity);
+    worker::CopyBackend &backend = active_copy_backend();
     requester_ = std::make_unique<worker::LoopWorker>(service_, requester_qp_num, *transport_,
-                                                      backend_, worker::LoopWorkerRole::requester);
+                                                      backend, worker::LoopWorkerRole::requester);
     responder_ = std::make_unique<worker::LoopWorker>(service_, responder_qp_num, *transport_,
-                                                      backend_, worker::LoopWorkerRole::responder);
+                                                      backend, worker::LoopWorkerRole::responder);
 }
 
 int DataService::start_backend() {
-    if (backend_.state() != gpu::PersistentCudaCopyBackendState::stopped) {
+    if (!stopped()) {
         return 0;
+    }
+    if (backend_kind_ == CopyBackendKind::copy_engine) {
+        gpu::CopyEngineCopyBackendConfig config;
+        config.device_ordinal = 0;
+        config.external_context = copy_engine_memory_backend_->context();
+        return copy_engine_backend_.start(config);
     }
     gpu::PersistentCudaCopyBackendConfig config;
     config.device_ordinal = 0;
@@ -152,19 +192,19 @@ int DataService::start_backend() {
     config.queue_capacity = kBackendCapacity;
     config.host_batch = gpu::kPersistentCudaCopyBackendHostBatch;
     config.max_batch_delay_nanoseconds = max_batch_delay_nanoseconds_;
-    return backend_.start(config);
+    return persistent_backend_.start(config);
 }
 
 int DataService::stop_backend(bool preserve_workers) noexcept {
-    if (backend_.state() == gpu::PersistentCudaCopyBackendState::accepting) {
-        const int status = backend_.request_stop();
+    if (backend_accepting()) {
+        const int status = backend_kind_ == CopyBackendKind::copy_engine
+                               ? copy_engine_backend_.request_stop()
+                               : persistent_backend_.request_stop();
         if (status != 0) {
             return status;
         }
     }
-    for (std::size_t iteration = 0;
-         backend_.state() == gpu::PersistentCudaCopyBackendState::draining && iteration < 1'000'000;
-         ++iteration) {
+    for (std::size_t iteration = 0; backend_draining() && iteration < 1'000'000; ++iteration) {
         if (workers_ready()) {
             (void)requester_->progress_once();
             (void)responder_->progress_once();
@@ -173,9 +213,12 @@ int DataService::stop_backend(bool preserve_workers) noexcept {
         } else {
             std::array<worker::BackendCompletion, gpu::kPersistentCudaCopyBackendHostBatch>
                 completions{};
-            (void)backend_.try_pop_completion_batch(completions.data(), completions.size());
+            (void)active_copy_backend().try_pop_completion_batch(completions.data(),
+                                                                 completions.size());
         }
-        const int status = backend_.wait();
+        const int status = backend_kind_ == CopyBackendKind::copy_engine
+                               ? copy_engine_backend_.wait()
+                               : persistent_backend_.wait();
         if (status == 0) {
             break;
         }
@@ -183,7 +226,7 @@ int DataService::stop_backend(bool preserve_workers) noexcept {
             return status;
         }
     }
-    if (backend_.state() != gpu::PersistentCudaCopyBackendState::stopped) {
+    if (!stopped()) {
         return ETIMEDOUT;
     }
     if (!preserve_workers) {

@@ -1,4 +1,6 @@
 #include "control/qp.hpp"
+#include "gpu/copy_engine.hpp"
+#include "gpu/copy_engine_copy_backend.hpp"
 #include "gpu/cuda_batch_copy_backend.hpp"
 #include "gpu/cuda_ipc_memory.hpp"
 #include "gpu/persistent_copy_backend.hpp"
@@ -7,6 +9,7 @@
 #include "worker/local_transport.hpp"
 #include "worker/worker.hpp"
 
+#include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -59,11 +62,137 @@ constexpr std::array<std::uint32_t, 14> kBandwidthWrSizes{
 enum class BackendKind {
     persistent,
     cuda_batch,
+    copy_engine,
 };
 
 const char *backend_name(BackendKind backend) {
-    return backend == BackendKind::cuda_batch ? "cuda-batch" : "persistent";
+    switch (backend) {
+    case BackendKind::cuda_batch:
+        return "cuda-batch";
+    case BackendKind::copy_engine:
+        return "copy-engine";
+    case BackendKind::persistent:
+    default:
+        return "persistent";
+    }
 }
+
+std::size_t backend_batch_size(BackendKind backend) {
+    switch (backend) {
+    case BackendKind::cuda_batch:
+        return ugdr::gpu::kCudaBatchCopyBackendMaxBatch;
+    case BackendKind::copy_engine:
+        return ugdr::gpu::kCopyEngineCopyBackendMaxBatch;
+    case BackendKind::persistent:
+    default:
+        return ugdr::gpu::kPersistentCudaCopyBackendHostBatch;
+    }
+}
+
+std::size_t backend_slot_count(BackendKind backend) {
+    switch (backend) {
+    case BackendKind::cuda_batch:
+        return ugdr::gpu::kCudaBatchCopyBackendSlotCount;
+    case BackendKind::copy_engine:
+        return ugdr::gpu::kCopyEngineCopyBackendDefaultSlots;
+    case BackendKind::persistent:
+    default:
+        return 0;
+    }
+}
+
+std::size_t backend_queue_capacity(BackendKind backend) {
+    switch (backend) {
+    case BackendKind::cuda_batch:
+        return ugdr::gpu::kCudaBatchCopyBackendPendingCapacity;
+    case BackendKind::copy_engine:
+        return ugdr::gpu::kCopyEngineCopyBackendPendingCapacity;
+    case BackendKind::persistent:
+    default:
+        return kBackendCapacity;
+    }
+}
+
+class ClientVmmAllocation {
+  public:
+    ~ClientVmmAllocation() {
+        release();
+    }
+
+    bool allocate(std::size_t bytes) {
+        release();
+        if (cuInit(0) != CUDA_SUCCESS) {
+            return false;
+        }
+        CUdevice device = 0;
+        if (cuDeviceGet(&device, 0) != CUDA_SUCCESS) {
+            return false;
+        }
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device;
+        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+
+        std::size_t granularity = 0;
+        if (cuMemGetAllocationGranularity(&granularity, &prop,
+                                          CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+            granularity == 0) {
+            return false;
+        }
+        const std::size_t aligned = ((bytes + granularity - 1) / granularity) * granularity;
+        CUmemGenericAllocationHandle handle = 0;
+        if (cuMemCreate(&handle, aligned, &prop, 0) != CUDA_SUCCESS) {
+            return false;
+        }
+        CUdeviceptr ptr = 0;
+        if (cuMemAddressReserve(&ptr, aligned, granularity, 0, 0) != CUDA_SUCCESS) {
+            (void)cuMemRelease(handle);
+            return false;
+        }
+        if (cuMemMap(ptr, aligned, 0, handle, 0) != CUDA_SUCCESS) {
+            (void)cuMemAddressFree(ptr, aligned);
+            (void)cuMemRelease(handle);
+            return false;
+        }
+        CUmemAccessDesc access{};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = device;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemSetAccess(ptr, aligned, &access, 1) != CUDA_SUCCESS) {
+            (void)cuMemUnmap(ptr, aligned);
+            (void)cuMemAddressFree(ptr, aligned);
+            (void)cuMemRelease(handle);
+            return false;
+        }
+        handle_ = handle;
+        ptr_ = ptr;
+        size_ = aligned;
+        return true;
+    }
+
+    void release() {
+        if (ptr_ != 0) {
+            (void)cuMemUnmap(ptr_, size_);
+            (void)cuMemAddressFree(ptr_, size_);
+            ptr_ = 0;
+        }
+        if (handle_ != 0) {
+            (void)cuMemRelease(handle_);
+            handle_ = 0;
+        }
+        size_ = 0;
+    }
+
+    [[nodiscard]] void *data() const noexcept {
+        return reinterpret_cast<void *>(ptr_);
+    }
+
+  private:
+    CUmemGenericAllocationHandle handle_ = 0;
+    CUdeviceptr ptr_ = 0;
+    std::size_t size_ = 0;
+};
 
 struct Options {
     std::uint64_t warmup_batches = 0;
@@ -72,6 +201,7 @@ struct Options {
     std::uint64_t latency_iterations = kDefaultLatencyIterations;
     std::uint64_t max_batch_delay_nanoseconds = kDefaultMaxBatchDelayNanoseconds;
     std::uint32_t wr_bytes = 0;
+    std::size_t copy_engine_channels = ugdr::gpu::kCopyEngineCopyBackendDefaultChannels;
     BackendKind backend = BackendKind::persistent;
     std::string daemon_path;
 };
@@ -92,14 +222,34 @@ struct LatencyResult {
 
 class ClientDaemonDataService final : public ugdr::control::ControlService {
   public:
-    ClientDaemonDataService(BackendKind backend_kind,
-                            std::uint64_t max_batch_delay_nanoseconds)
-        : transport_(kRequestCapacity, kResponseCapacity),
+    ClientDaemonDataService(BackendKind backend_kind, std::uint64_t max_batch_delay_nanoseconds,
+                            std::size_t copy_engine_channels)
+        : cuda_memory_backend_(backend_kind == BackendKind::copy_engine
+                                   ? nullptr
+                                   : std::make_unique<ugdr::gpu::RuntimeCudaIpcMemoryBackend>()),
+          copy_engine_memory_backend_(backend_kind == BackendKind::copy_engine
+                                          ? std::make_unique<ugdr::gpu::CopyEngineMemoryBackend>(0U)
+                                          : nullptr),
+          memory_backend_(
+              backend_kind == BackendKind::copy_engine
+                  ? static_cast<ugdr::gpu::CudaIpcMemoryBackend *>(
+                        copy_engine_memory_backend_.get())
+                  : static_cast<ugdr::gpu::CudaIpcMemoryBackend *>(cuda_memory_backend_.get())),
+          service_(*memory_backend_), transport_(kRequestCapacity, kResponseCapacity),
           backend_kind_(backend_kind),
           backend_(backend_kind == BackendKind::cuda_batch
                        ? static_cast<ugdr::worker::CopyBackend *>(&cuda_batch_backend_)
-                       : static_cast<ugdr::worker::CopyBackend *>(&persistent_backend_)),
-          max_batch_delay_nanoseconds_(max_batch_delay_nanoseconds) {
+                       : (backend_kind == BackendKind::copy_engine
+                              ? static_cast<ugdr::worker::CopyBackend *>(&copy_engine_backend_)
+                              : static_cast<ugdr::worker::CopyBackend *>(&persistent_backend_))),
+          max_batch_delay_nanoseconds_(max_batch_delay_nanoseconds),
+          copy_engine_channels_(copy_engine_channels) {
+    }
+
+    [[nodiscard]] int memory_initialization_status() const noexcept {
+        return backend_kind_ == BackendKind::copy_engine
+                   ? copy_engine_memory_backend_->initialization_status()
+                   : cuda_memory_backend_->initialization_status();
     }
 
     ugdr::control::ControlServiceResult
@@ -169,6 +319,28 @@ class ClientDaemonDataService final : public ugdr::control::ControlService {
     }
 
     void print_backend_metrics() const {
+        if (backend_kind_ == BackendKind::copy_engine) {
+            const std::uint64_t batches = copy_engine_backend_.submitted_batches();
+            const double occupancy =
+                batches == 0
+                    ? 0.0
+                    : static_cast<double>(copy_engine_backend_.submitted_payloads()) /
+                          static_cast<double>(batches * ugdr::gpu::kCopyEngineCopyBackendMaxBatch);
+            std::printf(
+                "benchmark=client_daemon_cuda_e2e phase=backend_metrics backend=copy-engine "
+                "batch_size=%zu slot_count=%zu active_channels=%zu submitted_batches=%llu "
+                "submitted_payloads=%llu batch_occupancy=%.6f doorbell_rings=%llu "
+                "semaphore_polls=%llu profile_sm_active=0.000 profile_copy_engine=userspace_rm\n",
+                ugdr::gpu::kCopyEngineCopyBackendMaxBatch,
+                ugdr::gpu::kCopyEngineCopyBackendDefaultSlots,
+                copy_engine_backend_.active_channels(),
+                static_cast<unsigned long long>(copy_engine_backend_.submitted_batches()),
+                static_cast<unsigned long long>(copy_engine_backend_.submitted_payloads()),
+                occupancy, static_cast<unsigned long long>(copy_engine_backend_.doorbell_rings()),
+                static_cast<unsigned long long>(copy_engine_backend_.semaphore_polls()));
+            std::fflush(stdout);
+            return;
+        }
         if (backend_kind_ != BackendKind::cuda_batch) {
             std::printf(
                 "benchmark=client_daemon_cuda_e2e phase=backend_metrics backend=persistent "
@@ -198,8 +370,6 @@ class ClientDaemonDataService final : public ugdr::control::ControlService {
         std::fflush(stdout);
     }
 
-    ugdr::gpu::RuntimeCudaIpcMemoryBackend memory_backend_;
-
   private:
     void make_workers_if_ready() {
         if (connected_qps_ < 2 || workers_ready()) {
@@ -224,6 +394,12 @@ class ClientDaemonDataService final : public ugdr::control::ControlService {
             ugdr::gpu::CudaBatchCopyBackendConfig config;
             config.device_ordinal = 0;
             backend_status_ = cuda_batch_backend_.start(config);
+        } else if (backend_kind_ == BackendKind::copy_engine) {
+            ugdr::gpu::CopyEngineCopyBackendConfig config;
+            config.device_ordinal = 0;
+            config.channel_count = copy_engine_channels_;
+            config.external_context = copy_engine_memory_backend_->context();
+            backend_status_ = copy_engine_backend_.start(config);
         } else {
             ugdr::gpu::PersistentCudaCopyBackendConfig config;
             config.device_ordinal = 0;
@@ -249,7 +425,9 @@ class ClientDaemonDataService final : public ugdr::control::ControlService {
         if (backend_accepting()) {
             backend_status_ = backend_kind_ == BackendKind::cuda_batch
                                   ? cuda_batch_backend_.request_stop()
-                                  : persistent_backend_.request_stop();
+                                  : (backend_kind_ == BackendKind::copy_engine
+                                         ? copy_engine_backend_.request_stop()
+                                         : persistent_backend_.request_stop());
             if (backend_status_ != 0) {
                 return;
             }
@@ -263,43 +441,56 @@ class ClientDaemonDataService final : public ugdr::control::ControlService {
         }
         const int status = backend_kind_ == BackendKind::cuda_batch
                                ? cuda_batch_backend_.wait()
-                               : persistent_backend_.wait();
+                               : (backend_kind_ == BackendKind::copy_engine
+                                      ? copy_engine_backend_.wait()
+                                      : persistent_backend_.wait());
         if (status != 0 && status != EAGAIN) {
             backend_status_ = status;
         }
     }
 
     [[nodiscard]] bool backend_stopped() const noexcept {
-        return backend_kind_ == BackendKind::cuda_batch
-                   ? cuda_batch_backend_.state() ==
-                         ugdr::gpu::CudaBatchCopyBackendState::stopped
-                   : persistent_backend_.state() ==
-                         ugdr::gpu::PersistentCudaCopyBackendState::stopped;
+        if (backend_kind_ == BackendKind::cuda_batch) {
+            return cuda_batch_backend_.state() == ugdr::gpu::CudaBatchCopyBackendState::stopped;
+        }
+        if (backend_kind_ == BackendKind::copy_engine) {
+            return copy_engine_backend_.state() == ugdr::gpu::CopyEngineCopyBackendState::stopped;
+        }
+        return persistent_backend_.state() == ugdr::gpu::PersistentCudaCopyBackendState::stopped;
     }
 
     [[nodiscard]] bool backend_accepting() const noexcept {
-        return backend_kind_ == BackendKind::cuda_batch
-                   ? cuda_batch_backend_.state() ==
-                         ugdr::gpu::CudaBatchCopyBackendState::accepting
-                   : persistent_backend_.state() ==
-                         ugdr::gpu::PersistentCudaCopyBackendState::accepting;
+        if (backend_kind_ == BackendKind::cuda_batch) {
+            return cuda_batch_backend_.state() == ugdr::gpu::CudaBatchCopyBackendState::accepting;
+        }
+        if (backend_kind_ == BackendKind::copy_engine) {
+            return copy_engine_backend_.state() == ugdr::gpu::CopyEngineCopyBackendState::accepting;
+        }
+        return persistent_backend_.state() == ugdr::gpu::PersistentCudaCopyBackendState::accepting;
     }
 
     [[nodiscard]] bool backend_draining() const noexcept {
-        return backend_kind_ == BackendKind::cuda_batch
-                   ? cuda_batch_backend_.state() ==
-                         ugdr::gpu::CudaBatchCopyBackendState::draining
-                   : persistent_backend_.state() ==
-                         ugdr::gpu::PersistentCudaCopyBackendState::draining;
+        if (backend_kind_ == BackendKind::cuda_batch) {
+            return cuda_batch_backend_.state() == ugdr::gpu::CudaBatchCopyBackendState::draining;
+        }
+        if (backend_kind_ == BackendKind::copy_engine) {
+            return copy_engine_backend_.state() == ugdr::gpu::CopyEngineCopyBackendState::draining;
+        }
+        return persistent_backend_.state() == ugdr::gpu::PersistentCudaCopyBackendState::draining;
     }
 
-    ugdr::control::QpService service_{memory_backend_};
+    std::unique_ptr<ugdr::gpu::RuntimeCudaIpcMemoryBackend> cuda_memory_backend_;
+    std::unique_ptr<ugdr::gpu::CopyEngineMemoryBackend> copy_engine_memory_backend_;
+    ugdr::gpu::CudaIpcMemoryBackend *memory_backend_ = nullptr;
+    ugdr::control::QpService service_;
     ugdr::worker::LocalTransport transport_;
     BackendKind backend_kind_ = BackendKind::persistent;
     ugdr::gpu::PersistentCudaCopyBackend persistent_backend_;
     ugdr::gpu::CudaBatchCopyBackend cuda_batch_backend_;
+    ugdr::gpu::CopyEngineCopyBackend copy_engine_backend_;
     ugdr::worker::CopyBackend *backend_ = nullptr;
     std::uint64_t max_batch_delay_nanoseconds_ = 0;
+    std::size_t copy_engine_channels_ = ugdr::gpu::kCopyEngineCopyBackendDefaultChannels;
     int connected_qps_ = 0;
     int backend_status_ = 0;
     std::uint64_t stage_buffer_base_ = 0;
@@ -309,9 +500,9 @@ class ClientDaemonDataService final : public ugdr::control::ControlService {
 };
 
 int child_main(const std::string &socket_path, int ready_fd, BackendKind backend,
-               std::uint64_t max_batch_delay_nanoseconds) {
-    ClientDaemonDataService data(backend, max_batch_delay_nanoseconds);
-    if (data.memory_backend_.initialization_status() != 0) {
+               std::uint64_t max_batch_delay_nanoseconds, std::size_t copy_engine_channels) {
+    ClientDaemonDataService data(backend, max_batch_delay_nanoseconds, copy_engine_channels);
+    if (data.memory_initialization_status() != 0) {
         const char skipped = 's';
         if (::write(ready_fd, &skipped, 1) != 1) {
             return 19;
@@ -503,8 +694,8 @@ bool parse_options(int argc, char **argv, Options *options) {
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--help") {
-            std::printf("usage: %s [--backend persistent|cuda-batch] "
-                        "[--daemon PATH] "
+            std::printf("usage: %s [--backend persistent|cuda-batch|copy-engine] "
+                        "[--daemon PATH] [--channels N] "
                         "[--warmup-batches N] [--bandwidth-batches N] "
                         "[--latency-warmup N] [--latency-iterations N] "
                         "[--max-batch-delay-ns N] [--wr-bytes N]\n",
@@ -524,6 +715,8 @@ bool parse_options(int argc, char **argv, Options *options) {
                 options->backend = BackendKind::persistent;
             } else if (std::strcmp(raw_value, "cuda-batch") == 0) {
                 options->backend = BackendKind::cuda_batch;
+            } else if (std::strcmp(raw_value, "copy-engine") == 0) {
+                options->backend = BackendKind::copy_engine;
             } else {
                 return false;
             }
@@ -543,6 +736,11 @@ bool parse_options(int argc, char **argv, Options *options) {
             options->latency_iterations = value;
         } else if (argument == "--max-batch-delay-ns") {
             options->max_batch_delay_nanoseconds = value;
+        } else if (argument == "--channels") {
+            if (value == 0 || value > ugdr::gpu::kCopyEngineCopyBackendMaxChannels) {
+                return false;
+            }
+            options->copy_engine_channels = static_cast<std::size_t>(value);
         } else if (argument == "--wr-bytes") {
             if (value < kPayloadBytes || value > kMaxWrBytes || value % kPayloadBytes != 0) {
                 return false;
@@ -603,7 +801,7 @@ int run_benchmark(const Options &options) {
         }
         const int result =
             child_main(socket_path, ready_pipe[1], options.backend,
-                       options.max_batch_delay_nanoseconds);
+                       options.max_batch_delay_nanoseconds, options.copy_engine_channels);
         (void)::close(ready_pipe[1]);
         std::_Exit(result);
     }
@@ -631,6 +829,8 @@ int run_benchmark(const Options &options) {
     int result = 0;
     void *source = nullptr;
     void *target = nullptr;
+    ClientVmmAllocation source_vmm;
+    ClientVmmAllocation target_vmm;
     ugdr_context *context = nullptr;
     ugdr_pd *source_pd = nullptr;
     ugdr_pd *target_pd = nullptr;
@@ -653,11 +853,18 @@ int run_benchmark(const Options &options) {
     int runtime_version = 0;
     int driver_version = 0;
     do {
+        bool buffers_allocated = false;
+        if (options.backend == BackendKind::copy_engine) {
+            buffers_allocated = source_vmm.allocate(kMaxWrBytes) && target_vmm.allocate(kMaxWrBytes);
+            source = source_vmm.data();
+            target = target_vmm.data();
+        } else {
+            buffers_allocated = cudaMalloc(&source, kMaxWrBytes) == cudaSuccess &&
+                                cudaMalloc(&target, kMaxWrBytes) == cudaSuccess;
+        }
         if (cudaGetDeviceProperties(&properties, 0) != cudaSuccess ||
             cudaRuntimeGetVersion(&runtime_version) != cudaSuccess ||
-            cudaDriverGetVersion(&driver_version) != cudaSuccess ||
-            cudaMalloc(&source, kMaxWrBytes) != cudaSuccess ||
-            cudaMalloc(&target, kMaxWrBytes) != cudaSuccess ||
+            cudaDriverGetVersion(&driver_version) != cudaSuccess || !buffers_allocated ||
             cudaMemcpy(source, source_data.data(), source_data.size(), cudaMemcpyHostToDevice) !=
                 cudaSuccess ||
             cudaMemset(target, 0, kMaxWrBytes) != cudaSuccess ||
@@ -780,22 +987,12 @@ int run_benchmark(const Options &options) {
                 "logical_payload_bytes=%llu warmup_seconds=%.6f elapsed_seconds=%.6f "
                 "parent_MWR_per_s=%.6f payload_MTask_per_s=%.6f "
                 "logical_payload_GB_per_s=%.6f correctness_passed=1\n",
-                backend_name(options.backend),
-                options.backend == BackendKind::cuda_batch
-                    ? ugdr::gpu::kCudaBatchCopyBackendMaxBatch
-                    : ugdr::gpu::kPersistentCudaCopyBackendHostBatch,
-                options.backend == BackendKind::cuda_batch
-                    ? ugdr::gpu::kCudaBatchCopyBackendSlotCount
-                    : 0,
-                UGDR_BENCHMARK_BUILD_TYPE, properties.name, runtime_version, driver_version,
-                properties.l2CacheSize, bandwidth.wr_bytes, kPayloadBytes,
-                static_cast<unsigned long long>(payloads_per_wr), kQueueDepth, kQueueDepth,
-                options.backend == BackendKind::cuda_batch
-                    ? ugdr::gpu::kCudaBatchCopyBackendMaxBatch
-                    : ugdr::gpu::kPersistentCudaCopyBackendHostBatch,
-                options.backend == BackendKind::cuda_batch
-                    ? ugdr::gpu::kCudaBatchCopyBackendPendingCapacity
-                    : kBackendCapacity,
+                backend_name(options.backend), backend_batch_size(options.backend),
+                backend_slot_count(options.backend), UGDR_BENCHMARK_BUILD_TYPE, properties.name,
+                runtime_version, driver_version, properties.l2CacheSize, bandwidth.wr_bytes,
+                kPayloadBytes, static_cast<unsigned long long>(payloads_per_wr), kQueueDepth,
+                kQueueDepth, backend_batch_size(options.backend),
+                backend_queue_capacity(options.backend),
                 static_cast<unsigned long long>(kControlPollInterval),
                 static_cast<unsigned long long>(options.max_batch_delay_nanoseconds),
                 static_cast<unsigned long long>(bandwidth.warmup_batches),
@@ -822,14 +1019,8 @@ int run_benchmark(const Options &options) {
                 "elapsed_seconds=%.6f samples=%zu latency_min_us=%.3f latency_max_us=%.3f "
                 "latency_avg_us=%.3f latency_p50_us=%.3f latency_p99_us=%.3f "
                 "latency_p99_9_us=%.3f correctness_passed=1\n",
-                backend_name(options.backend),
-                options.backend == BackendKind::cuda_batch
-                    ? ugdr::gpu::kCudaBatchCopyBackendMaxBatch
-                    : ugdr::gpu::kPersistentCudaCopyBackendHostBatch,
-                options.backend == BackendKind::cuda_batch
-                    ? ugdr::gpu::kCudaBatchCopyBackendSlotCount
-                    : 0,
-                UGDR_BENCHMARK_BUILD_TYPE, properties.name, latency->wr_bytes, kPayloadBytes,
+                backend_name(options.backend), backend_batch_size(options.backend),
+                backend_slot_count(options.backend), UGDR_BENCHMARK_BUILD_TYPE, properties.name, latency->wr_bytes, kPayloadBytes,
                 (latency->wr_bytes + kPayloadBytes - 1) / kPayloadBytes,
                 static_cast<unsigned long long>(options.max_batch_delay_nanoseconds),
                 static_cast<unsigned long long>(options.latency_warmup),
@@ -868,11 +1059,16 @@ int run_benchmark(const Options &options) {
     if (context != nullptr) {
         cleanup_ok = ugdr_close_device(context) == 0 && cleanup_ok;
     }
-    if (source != nullptr) {
-        cleanup_ok = cudaFree(source) == cudaSuccess && cleanup_ok;
-    }
-    if (target != nullptr) {
-        cleanup_ok = cudaFree(target) == cudaSuccess && cleanup_ok;
+    if (options.backend == BackendKind::copy_engine) {
+        source_vmm.release();
+        target_vmm.release();
+    } else {
+        if (source != nullptr) {
+            cleanup_ok = cudaFree(source) == cudaSuccess && cleanup_ok;
+        }
+        if (target != nullptr) {
+            cleanup_ok = cudaFree(target) == cudaSuccess && cleanup_ok;
+        }
     }
     (void)::unsetenv("UGDR_DAEMON_SOCKET");
 

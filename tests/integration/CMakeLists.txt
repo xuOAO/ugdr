@@ -248,6 +248,39 @@ set_tests_properties(
         TIMEOUT 30
 )
 
+add_executable(ugdr_loop_worker_copy_engine_test
+    loop_worker_cuda_test.cpp
+)
+target_compile_definitions(ugdr_loop_worker_copy_engine_test
+    PRIVATE
+        UGDR_TEST_COPY_ENGINE_BACKEND=1
+)
+target_include_directories(ugdr_loop_worker_copy_engine_test
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/tests
+)
+target_link_libraries(ugdr_loop_worker_copy_engine_test
+    PRIVATE
+        ugdr_api
+        ugdr_control
+        ugdr_cuda_backend
+        ugdr_gpu
+        ugdr_ipc
+        ugdr_worker
+        ${CUDA_DRIVER_LIBRARY}
+)
+add_test(
+    NAME ugdr_loop_worker_copy_engine
+    COMMAND ugdr_loop_worker_copy_engine_test
+)
+set_tests_properties(
+    ugdr_loop_worker_copy_engine
+    PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 30
+)
+
 add_executable(ugdr_persistent_copy_test
     persistent_copy_test.cpp
 )
@@ -352,6 +385,30 @@ add_test(
 )
 set_tests_properties(
     ugdr_cuda_batch_copy_backend_copy
+    PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60
+)
+
+add_executable(ugdr_copy_engine_copy_backend_copy_test
+    copy_engine_copy_backend_copy_test.cpp
+)
+target_include_directories(ugdr_copy_engine_copy_backend_copy_test
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(ugdr_copy_engine_copy_backend_copy_test
+    PRIVATE
+        ugdr_cuda_backend
+        ugdr_gpu
+        ${CUDA_DRIVER_LIBRARY}
+)
+add_test(
+    NAME ugdr_copy_engine_copy_backend_copy
+    COMMAND ugdr_copy_engine_copy_backend_copy_test
+)
+set_tests_properties(
+    ugdr_copy_engine_copy_backend_copy
     PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 60
